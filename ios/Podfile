@@ -1,0 +1,130 @@
+# Resolve react_native_pods.rb with node to allow for hoisting
+require Pod::Executable.execute_command('node', ['-p',
+  'require.resolve(
+    "react-native/scripts/react_native_pods.rb",
+    {paths: [process.argv[1]]},
+  )', __dir__]).strip
+
+platform :ios, min_ios_version_supported
+prepare_react_native_project!
+
+# Firebase Swift pod'larının (FirebaseAuth vb.) statik kütüphane olarak entegre
+# edilebilmesi için modül haritaları üretir.
+use_modular_headers!
+
+linkage = ENV['USE_FRAMEWORKS']
+if linkage != nil
+  Pod::UI.puts "Configuring Pod with #{linkage}ally linked Frameworks".green
+  use_frameworks! :linkage => linkage.to_sym
+end
+
+target 'haritadaNotlar' do
+  config = use_native_modules!
+rn_maps_path = '../node_modules/react-native-maps'
+pod 'react-native-maps/Google', :path => rn_maps_path
+  use_react_native!(
+    :path => config[:reactNativePath],
+    # An absolute path to your application root.
+    :app_path => "#{Pod::Config.instance.installation_root}/.."
+  )
+
+  post_install do |installer|
+    react_native_post_install(
+      installer,
+      config[:reactNativePath],
+      :mac_catalyst_enabled => false,
+      # :ccache_enabled => true
+    )
+
+    # gRPC-Core/gRPC-C++ modulemap konum hatası fix'i (gRPC 1.69 + Xcode 16/26).
+    # CocoaPods modulemap'i "Target Support Files" altında üretiyor ama build
+    # ayarları onu "Headers/Private/grpc/..." içinde arıyor. Hem MODULEMAP_FILE
+    # ayarındaki hem de OTHER_C(PLUSPLUS)FLAGS içindeki -fmodule-map-file
+    # referanslarını tarayıp eksik modulemap'leri beklenen konuma kopyalar.
+    require 'fileutils'
+    pods_root = installer.sandbox.root
+
+    # Bir modulemap dosyasını PODS_ROOT göreceli yola, "Target Support Files"
+    # altındaki kaynağından kopyalar (yoksa).
+    ensure_modulemap = lambda do |rel_path|
+      return if rel_path.nil? || rel_path.empty?
+      # Yalnızca PODS_ROOT'a göre çözülebilen yolları ele al; build sırasında
+      # üretilen ${PODS_CONFIGURATION_BUILD_DIR}/... gibi yolları atla.
+      return if rel_path.include?('$')
+      dest = File.join(pods_root, rel_path)
+      return if File.exist?(dest)
+      # Kaynağı tüm "Target Support Files/*" klasörlerinde isme göre ara.
+      src = Dir.glob(File.join(pods_root, 'Target Support Files', '*', File.basename(rel_path))).first
+      return if src.nil? || !File.exist?(src)
+      FileUtils.mkdir_p(File.dirname(dest))
+      FileUtils.cp(src, dest)
+    end
+
+    installer.pods_project.targets.each do |target|
+      target.build_configurations.each do |config|
+        ensure_modulemap.call(config.build_settings['MODULEMAP_FILE'])
+      end
+    end
+
+    # -fmodule-map-file referansları CocoaPods tarafından çoğunlukla projenin
+    # build_settings'inde değil üretilen .xcconfig dosyalarında tutulur; bu
+    # yüzden tüm Target Support Files xcconfig'lerini tarayıp PODS_ROOT'a göre
+    # eksik modulemap'leri kopyalarız (özellikle gRPC-C++ -> gRPC-Core.modulemap).
+    xcconfigs = Dir.glob(File.join(pods_root, 'Target Support Files', '*', '*.xcconfig'))
+    Pod::UI.puts "[modulemap-fix] pods_root=#{pods_root} xcconfig sayisi=#{xcconfigs.length}".yellow
+    xcconfigs.each do |xcconfig|
+      File.read(xcconfig).scan(/-fmodule-map-file="?\$\{PODS_ROOT\}\/([^"\s]+\.modulemap)"?/).each do |m|
+        Pod::UI.puts "[modulemap-fix] kopyalaniyor: #{m[0]}".yellow
+        ensure_modulemap.call(m[0])
+      end
+    end
+
+    # FirebaseAuth-Swift.h konum hatası fix'i (Firebase 12 + Xcode 16/26).
+    # Firebase umbrella başlığı <FirebaseAuth/FirebaseAuth-Swift.h> import ediyor,
+    # ancak Xcode 26 üretilen Swift uyumluluk header'ını "<Module>/Swift
+    # Compatibility Header/" alt klasörüne koyuyor; bu yüzden header public
+    # arama yolunda bulunamıyor ("FirebaseAuth-Swift.h file not found").
+    # FirebaseAuth derlenince üretilen header'ı public header dizinine kopyalayan
+    # bir build phase ekler ve onu kullanan RNFB pod'larını FirebaseAuth'a bağımlı
+    # yapar (kopyalama tüketicilerden önce çalışsın diye).
+    swift_header_modules = ['FirebaseAuth']
+    producers = {}
+    installer.pods_project.targets.each do |t|
+      producers[t.name] = t if swift_header_modules.include?(t.name)
+    end
+
+    installer.pods_project.targets.each do |target|
+      if swift_header_modules.include?(target.name)
+        mod = target.name
+        # Pods projesinin SRCROOT'u ios/Pods'tur; public header'lar buradadır.
+        dst = "${SRCROOT}/Headers/Public/#{mod}/#{mod}-Swift.h"
+        phase = target.new_shell_script_build_phase("[Fix] Copy #{mod}-Swift.h to Public Headers")
+        phase.shell_script = <<~SH
+          set -e
+          SRC="${BUILT_PRODUCTS_DIR}/#{mod}/Swift Compatibility Header/#{mod}-Swift.h"
+          DST="#{dst}"
+          if [ -f "$SRC" ]; then
+            mkdir -p "$(dirname "$DST")"
+            cp -f "$SRC" "$DST"
+          fi
+        SH
+        phase.output_paths = [dst]
+        # Script sandbox'ı Headers/Public'e yazmayı engellemesin.
+        target.build_configurations.each do |c|
+          c.build_settings['ENABLE_USER_SCRIPT_SANDBOXING'] = 'NO'
+        end
+      end
+
+      # Firebase umbrella'sını (Firebase.h) dahil eden RNFB pod'ları, kopyalama
+      # build phase'i önce çalışsın diye FirebaseAuth'a bağımlı olmalı.
+      if target.name.start_with?('RNFB')
+        swift_header_modules.each do |dep_name|
+          dep = producers[dep_name]
+          next if dep.nil?
+          already = target.dependencies.any? { |d| d.target && d.target.uuid == dep.uuid }
+          target.add_dependency(dep) unless already
+        end
+      end
+    end
+  end
+end
